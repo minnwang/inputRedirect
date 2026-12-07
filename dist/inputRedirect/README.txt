@@ -1,4 +1,4 @@
-﻿剑网3 键盘桥（JX3 Keyboard Bridge）
+﻿inputRedirect
 
 作用
   有些程序（例如剑网3）会丢弃模拟按键，导致远程串流（Moonlight / Parsec）时键盘失灵。
