@@ -39,6 +39,7 @@ const TIMER_STATUS: usize = 1;
 
 const CMD_TOGGLE: usize = 2002;
 const CMD_MAP: usize = 2004;
+const CMD_AUTOSTART: usize = 2007;
 const CMD_DRIVER: usize = 2006;
 const CMD_QUIT: usize = 2005;
 
@@ -50,14 +51,14 @@ const MAP_CLEAR_ALL: usize = 3103;
 
 const ROWS: usize = 8;
 const NAMES: [&str; ROWS] = [
-    "左 Ctrl", "右 Ctrl", "左 Shift", "右 Shift", "左 Alt", "右 Alt", "左 Win", "右 Win",
+    "左 Ctrl", "右 Ctrl", "左 Shift", "右 Shift", "左 Alt", "右 Alt", "左 Win", "反引号 `",
 ];
-const USAGES: [u8; ROWS] = [0xE0, 0xE4, 0xE1, 0xE5, 0xE2, 0xE6, 0xE3, 0xE7];
+const USAGES: [u8; ROWS] = [0xE0, 0xE4, 0xE1, 0xE5, 0xE2, 0xE6, 0xE3, 0x35];
 
 /// The key Windows already reports for each of those usages. A row that maps
 /// a key onto itself is left out of the file: it would send the key through the
 /// virtual device for no gain, and the device does not handle every key.
-const NATURAL: [u16; ROWS] = [0xA2, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C];
+const NATURAL: [u16; ROWS] = [0xA2, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0xC0];
 
 static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
 static MAP_WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -181,7 +182,7 @@ unsafe fn show() {
     };
     RegisterClassW(&map_class);
 
-    let title = wide("剑网3 键盘桥");
+    let title = wide("inputRedirect");
     let window = CreateWindowExW(
         Default::default(),
         w!("JX3KbdBridgeWindow"),
@@ -189,8 +190,8 @@ unsafe fn show() {
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        outer_size(px(700), px(410)).0,
-        outer_size(px(700), px(410)).1,
+        outer_size(px(700), px(400)).0,
+        outer_size(px(700), px(400)).1,
         None,
         None,
         Some(instance.into()),
@@ -220,6 +221,32 @@ unsafe fn show() {
         40,
     );
 
+
+    let autostart = CreateWindowExW(
+        Default::default(),
+        w!("BUTTON"),
+        w!("随电脑启动"),
+        WS_CHILD
+            | WS_VISIBLE
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x0003),
+        32,
+        316,
+        240,
+        34,
+        Some(window),
+        Some(HMENU(CMD_AUTOSTART as *mut core::ffi::c_void)),
+        None,
+        None,
+    )
+    .unwrap_or_default();
+    set_font(autostart);
+    let checked = autostart_enabled();
+    let _ = SendMessageW(
+        autostart,
+        windows::Win32::UI::WindowsAndMessaging::BM_SETCHECK,
+        Some(WPARAM(checked as usize)),
+        None,
+    );
 
     child(window, "BUTTON", "启动引擎", CMD_TOGGLE, 32, 230, 210, 62);
     child(window, "BUTTON", "键盘映射", CMD_MAP, 262, 230, 190, 62);
@@ -284,7 +311,7 @@ fn tray_data(window: HWND) -> NOTIFYICONDATAW {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = WM_TRAY;
     let mut tip = [0u16; 128];
-    for (slot, ch) in tip.iter_mut().zip("剑网3 键盘桥".encode_utf16()) {
+    for (slot, ch) in tip.iter_mut().zip("inputRedirect".encode_utf16()) {
         *slot = ch;
     }
     data.szTip = tip;
@@ -326,6 +353,21 @@ unsafe extern "system" fn window_proc(
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
                 CMD_TOGGLE => toggle_keyboard(),
+                CMD_AUTOSTART => {
+                    let control = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                        Some(window),
+                        CMD_AUTOSTART as i32,
+                    )
+                    .unwrap_or_default();
+                    let state = SendMessageW(
+                        control,
+                        windows::Win32::UI::WindowsAndMessaging::BM_GETCHECK,
+                        None,
+                        None,
+                    )
+                    .0 as usize;
+                    set_autostart(state == 1);
+                }
                 CMD_MAP => show_mapping(image_base()),
                 CMD_QUIT => {
                     let _ = DestroyWindow(window);
@@ -572,6 +614,7 @@ fn key_name(vk: u16) -> String {
         0xA5 => "右 Alt".to_owned(),
         0x5B => "左 Win".to_owned(),
         0x5C => "右 Win".to_owned(),
+        0xC0 => "反引号 `".to_owned(),
         other => format!("VK 0x{other:02X}"),
     }
 }
@@ -777,13 +820,77 @@ unsafe extern "system" fn map_proc(
     }
 }
 
+/// The task that starts the program at logon. A task, not a Run key: the
+/// program needs administrator rights and a Run entry would raise a prompt.
+const AUTOSTART_TASK: &str = "inputRedirect";
+
+fn run_hidden(program: &str, args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new(program)
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn autostart_enabled() -> bool {
+    run_hidden("schtasks", &["/Query", "/TN", AUTOSTART_TASK])
+}
+
+fn set_autostart(enabled: bool) {
+    if enabled {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let target = format!("\"{}\" --tray", exe.display());
+        run_hidden(
+            "schtasks",
+            &[
+                "/Create",
+                "/TN",
+                AUTOSTART_TASK,
+                "/TR",
+                &target,
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+                "/F",
+            ],
+        );
+    } else {
+        run_hidden("schtasks", &["/Delete", "/TN", AUTOSTART_TASK, "/F"]);
+    }
+}
+
+/// Pins the program to the start menu the first time it runs.
+fn ensure_start_menu_shortcut() {
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return;
+    };
+    let link = std::path::Path::new(&appdata)
+        .join("Microsoft\\Windows\\Start Menu\\Programs\\inputRedirect.lnk");
+    if link.exists() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let script = format!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Save()",
+        link.display(),
+        exe.display(),
+        exe.parent().map(|dir| dir.display().to_string()).unwrap_or_default()
+    );
+    run_hidden(
+        "powershell",
+        &["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script],
+    );
+}
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 pub fn error_box(message: &str) {
     let text = wide(message);
-    let title = wide("剑网3 键盘桥");
+    let title = wide("inputRedirect");
     unsafe {
         let _ = MessageBoxW(
             None,
