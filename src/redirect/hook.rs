@@ -1,0 +1,333 @@
+//! The low-level hooks and the thread that owns them.
+//!
+//! Windows delivers hook callbacks on the thread that installed them, and only
+//! while that thread pumps messages - so the hooks get a thread of their own,
+//! and the user interface keeps its own.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Sender, channel};
+use std::thread::JoinHandle;
+
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, HOOKPROC, KBDLLHOOKSTRUCT, KillTimer,
+    MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1,
+};
+
+use crate::error::{Error, Result};
+use crate::hid::MouseButtons;
+
+use super::{Decision, on_button, on_key};
+
+/// How often the hooks are replaced. Windows drops a low-level hook whose
+/// callback overran `LowLevelHooksTimeout` and says nothing about it, and no
+/// call reports whether a handle is still in the chain.
+///
+/// Long enough to cost nothing, short enough that a redirect that has been cut
+/// off comes back before the user gives up on it.
+const REARM_INTERVAL_MS: u32 = 30_000;
+
+
+
+/// A key as the hook reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub scan_code: u16,
+    /// The virtual key, kept because remote-desktop hosts such as Sunshine
+    /// inject keys with a virtual key and no scan code at all.
+    pub vk: u16,
+    pub extended: bool,
+    pub pressed: bool,
+}
+
+/// A mouse button as the hook reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ButtonEvent {
+    pub button: MouseButtons,
+    pub pressed: bool,
+}
+
+/// Owns the hook thread and takes the hooks down when dropped.
+pub struct HookThread {
+    thread_id: u32,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl HookThread {
+    pub fn spawn() -> Result<Self> {
+        let (ready, started) = channel();
+
+        let handle = std::thread::Builder::new()
+            .name("input-hooks".to_owned())
+            .spawn(move || run(&ready))
+            .map_err(|error| Error::Hook(error.to_string()))?;
+
+        match started.recv() {
+            Ok(Some(thread_id)) => Ok(Self {
+                thread_id,
+                handle: Some(handle),
+            }),
+            _ => Err(Error::Hook(
+                "Windows did not accept the input hooks".to_owned(),
+            )),
+        }
+    }
+
+    /// Asks the hook thread to unhook and stop, and waits for it.
+    pub fn stop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+
+        // SAFETY: the thread id belongs to the thread we started; the worst a
+        // stale id can do is deliver a quit message nobody is waiting for.
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+
+        let _ = handle.join();
+    }
+}
+
+impl Drop for HookThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run(ready: &Sender<Option<u32>>) {
+    // SAFETY: the hooks are installed and removed on this thread, and the
+    // message loop between the two calls is what keeps them alive.
+    unsafe {
+        // Only whether a hook exists matters from here on, and a handle is
+        // Copy where a Result is not.
+        let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0).ok();
+        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0).ok();
+
+        let (Some(mut keyboard), Some(mut mouse)) = (keyboard, mouse) else {
+            // Whichever one Windows did accept has to come back down here.
+            // This thread is about to end, and Windows goes on calling a hook
+            // whose owner is gone until it times out - with the only handle
+            // that could remove it dropped along with this frame.
+            take_down([keyboard, mouse]);
+
+            let _ = ready.send(None);
+            return;
+        };
+
+        let _ = ready.send(Some(GetCurrentThreadId()));
+
+        // A thread timer: no window, so the message arrives here rather than
+        // through a window procedure. Zero asks Windows to pick the id.
+        let timer = SetTimer(None, 0, REARM_INTERVAL_MS, None);
+
+        let mut message = MSG::default();
+        loop {
+            // Three answers, not two: a positive number is a message, zero is
+            // the quit request, and -1 is a failure. Reading -1 as "carry on"
+            // is what turns a broken loop into a busy one.
+            let waiting = GetMessageW(&mut message, None, 0, 0).0;
+            if waiting <= 0 {
+                break;
+            }
+
+            if message.message == WM_TIMER {
+                rearm(WH_KEYBOARD_LL, &mut keyboard, Some(keyboard_hook));
+                rearm(WH_MOUSE_LL, &mut mouse, Some(mouse_hook));
+                continue;
+            }
+
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+
+        if timer != 0 {
+            let _ = KillTimer(None, timer);
+        }
+
+        take_down([Some(keyboard), Some(mouse)]);
+    }
+}
+
+/// Puts a fresh hook in place of `current`, in case Windows has quietly
+/// dropped it.
+///
+/// The new one goes in before the old one comes out, so the chain is never
+/// without a hook of ours; and if Windows refuses the new one, the old handle
+/// is left exactly as it was rather than thrown away.
+fn rearm(kind: WINDOWS_HOOK_ID, current: &mut HHOOK, callback: HOOKPROC) {
+    // SAFETY: called on the thread that owns these hooks, which is the only
+    // thread allowed to install or remove them.
+    let Ok(fresh) = (unsafe { SetWindowsHookExW(kind, callback, None, 0) }) else {
+        return;
+    };
+
+    take_down([Some(std::mem::replace(current, fresh))]);
+}
+
+/// Removes the hooks that were installed, ignoring the ones that were not.
+///
+/// Must run on the thread that installed them, which is the only one allowed
+/// to remove them.
+fn take_down<const N: usize>(hooks: [Option<HHOOK>; N]) {
+    for hook in hooks.into_iter().flatten() {
+        // SAFETY: each handle came from SetWindowsHookExW on this thread and is
+        // removed exactly once.
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+}
+
+const SWALLOWED: LRESULT = LRESULT(1);
+
+/// Keeps a panic on our side of the boundary.
+///
+/// Unwinding out of an `extern "system"` function aborts the process, and an
+/// abort skips every destructor - which is precisely how a key ends up held
+/// down forever. Letting the event through is always the safe answer.
+fn decided_safely(decide: impl FnOnce() -> Decision) -> Decision {
+    catch_unwind(AssertUnwindSafe(decide)).unwrap_or(Decision::PassThrough)
+}
+
+unsafe extern "system" fn keyboard_hook(code: i32, event: WPARAM, data: LPARAM) -> LRESULT {
+    if code < 0 {
+        // SAFETY: the arguments are handed back exactly as Windows passed them
+        // in, and None asks it to find the next hook in the chain itself.
+        return unsafe { CallNextHookEx(None, code, event, data) };
+    }
+
+    // SAFETY: for code >= 0 Windows guarantees lparam points at a KBDLLHOOKSTRUCT.
+    let info = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
+    let message = event.0 as u32;
+
+    let key = KeyEvent {
+        scan_code: info.scanCode as u16,
+        vk: info.vkCode as u16,
+        extended: info.flags.0 & 0x01 != 0,
+        pressed: message == WM_KEYDOWN || message == WM_SYSKEYDOWN,
+    };
+
+    if decided_safely(|| on_key(key)) == Decision::Swallow {
+        return SWALLOWED;
+    }
+
+    // SAFETY: as above - the event travels on untouched.
+    unsafe { CallNextHookEx(None, code, event, data) }
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, event: WPARAM, data: LPARAM) -> LRESULT {
+    if code < 0 {
+        // SAFETY: the arguments are handed back exactly as Windows passed them
+        // in, and None asks it to find the next hook in the chain itself.
+        return unsafe { CallNextHookEx(None, code, event, data) };
+    }
+
+    // SAFETY: for code >= 0 Windows guarantees lparam points at a MSLLHOOKSTRUCT.
+    let info = unsafe { &*(data.0 as *const MSLLHOOKSTRUCT) };
+
+    if let Some(button) = button_of(event.0 as u32, info.mouseData) {
+        if decided_safely(|| on_button(button)) == Decision::Swallow {
+            return SWALLOWED;
+        }
+    }
+
+    // SAFETY: as above - the event travels on untouched.
+    unsafe { CallNextHookEx(None, code, event, data) }
+}
+
+/// Pointer movement and wheel messages are deliberately not translated: they
+/// already work, and repeating them would only add lag.
+fn button_of(message: u32, extra: u32) -> Option<ButtonEvent> {
+    let (button, pressed) = match message {
+        WM_LBUTTONDOWN => (MouseButtons::LEFT, true),
+        WM_LBUTTONUP => (MouseButtons::LEFT, false),
+        WM_RBUTTONDOWN => (MouseButtons::RIGHT, true),
+        WM_RBUTTONUP => (MouseButtons::RIGHT, false),
+        WM_MBUTTONDOWN => (MouseButtons::MIDDLE, true),
+        WM_MBUTTONUP => (MouseButtons::MIDDLE, false),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let button = if (extra >> 16) as u16 == XBUTTON1 {
+                MouseButtons::BACK
+            } else {
+                MouseButtons::FORWARD
+            };
+            (button, message == WM_XBUTTONDOWN)
+        }
+        _ => return None,
+    };
+
+    Some(ButtonEvent { button, pressed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_button_message_maps_to_its_button_and_direction() {
+        let cases = [
+            (WM_LBUTTONDOWN, MouseButtons::LEFT, true),
+            (WM_LBUTTONUP, MouseButtons::LEFT, false),
+            (WM_RBUTTONDOWN, MouseButtons::RIGHT, true),
+            (WM_RBUTTONUP, MouseButtons::RIGHT, false),
+            (WM_MBUTTONDOWN, MouseButtons::MIDDLE, true),
+            (WM_MBUTTONUP, MouseButtons::MIDDLE, false),
+        ];
+
+        for (message, button, pressed) in cases {
+            assert_eq!(button_of(message, 0), Some(ButtonEvent { button, pressed }));
+        }
+    }
+
+    #[test]
+    fn the_two_side_buttons_are_told_apart_by_the_extra_word() {
+        let back = button_of(WM_XBUTTONDOWN, u32::from(XBUTTON1) << 16);
+        let forward = button_of(WM_XBUTTONDOWN, 2 << 16);
+
+        assert_eq!(back.unwrap().button, MouseButtons::BACK);
+        assert_eq!(forward.unwrap().button, MouseButtons::FORWARD);
+    }
+
+    #[test]
+    fn movement_and_wheel_are_not_treated_as_buttons() {
+        assert_eq!(button_of(0x0200, 0), None); // WM_MOUSEMOVE
+        assert_eq!(button_of(0x020A, 0), None); // WM_MOUSEWHEEL
+    }
+
+    #[test]
+    fn a_callback_that_panics_lets_the_event_through() {
+        let decision = decided_safely(|| panic!("a bug in the decision"));
+
+        assert_eq!(decision, Decision::PassThrough);
+    }
+
+    #[test]
+    fn a_callback_that_works_keeps_its_answer() {
+        assert_eq!(decided_safely(|| Decision::Swallow), Decision::Swallow);
+    }
+
+
+
+
+    /// Replacing the hooks costs a pair of calls, so the interval has to stay
+    /// far above the timeout that makes it necessary in the first place.
+    #[test]
+    fn the_hooks_are_replaced_rarely_enough_to_cost_nothing() {
+        let default_timeout_ms = 300;
+
+        assert!(REARM_INTERVAL_MS >= 30 * default_timeout_ms);
+    }
+
+    /// The failure path hands `take_down` whatever the two calls produced, and
+    /// a hook that was never installed must not be removed.
+    #[test]
+    fn taking_down_hooks_that_were_never_installed_does_nothing() {
+        take_down([None]);
+        take_down::<0>([]);
+    }
+}
