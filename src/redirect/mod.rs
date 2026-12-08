@@ -1,7 +1,7 @@
 //! Turning real input into virtual input.
 
 mod echo;
-mod remap;
+pub mod remap;
 mod hook;
 
 use std::sync::atomic::{AtomicBool, Ordering};

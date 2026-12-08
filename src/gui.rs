@@ -40,11 +40,14 @@ const TIMER_STATUS: usize = 1;
 const CMD_TOGGLE: usize = 2002;
 const CMD_MAP: usize = 2004;
 const CMD_AUTOSTART: usize = 2007;
+const CMD_PROFILE: usize = 2008;
 const CMD_DRIVER: usize = 2006;
 const CMD_QUIT: usize = 2005;
 
 const MAP_SAVE: usize = 3101;
 const MAP_CLOSE: usize = 3102;
+const MAP_DELETE: usize = 3104;
+const MAP_NAME: usize = 3201;
 const MAP_ROW0: usize = 3001;
 const MAP_CLEAR0: usize = 3200;
 const MAP_CLEAR_ALL: usize = 3103;
@@ -71,7 +74,7 @@ pub fn start_log(message: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(std::env::temp_dir().join("jx3kbd-start.log"))
+        .open(std::env::temp_dir().join("inputredirect-start.log"))
     {
         let _ = writeln!(file, "{message}");
     }
@@ -96,7 +99,7 @@ fn claim_single() -> bool {
         // A plain user cannot create a Global object, so a failure to create it
         // must not be read as "another copy is running" - that would make a
         // double-click do nothing at all.
-        let Ok(handle) = CreateMutexW(None, true, &HSTRING::from("Global\\JX3KbdBridge.UI")) else {
+        let Ok(handle) = CreateMutexW(None, true, &HSTRING::from("Global\\InputRedirect.UI")) else {
             return true;
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -134,7 +137,7 @@ pub fn relaunch_elevated() {
 /// program will not start".
 unsafe fn focus_existing() {
     use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-    if let Ok(window) = FindWindowW(w!("JX3KbdBridgeWindow"), PCWSTR::null()) {
+    if let Ok(window) = FindWindowW(w!("InputRedirectWindow"), PCWSTR::null()) {
         if !window.is_invalid() {
             let _ = ShowWindow(window, SW_SHOW);
             let _ = SetForegroundWindow(window);
@@ -147,6 +150,8 @@ pub fn run() -> Result<()> {
     if !claim_single() {
         return Ok(());
     }
+    crate::redirect::remap::migrate_legacy();
+    ensure_start_menu_shortcut();
     let driver = Driver::connect(&mut |_step| {})?;
     let driver = std::sync::Arc::new(driver);
     let engine = Engine::install(std::sync::Arc::clone(&driver))?;
@@ -165,7 +170,7 @@ unsafe fn show() {
         lpfnWndProc: Some(window_proc),
         hInstance: instance.into(),
         hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
-        lpszClassName: w!("JX3KbdBridgeWindow"),
+        lpszClassName: w!("InputRedirectWindow"),
         hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((5 + 1) as *mut core::ffi::c_void),
         ..Default::default()
     };
@@ -176,7 +181,7 @@ unsafe fn show() {
         lpfnWndProc: Some(map_proc),
         hInstance: instance.into(),
         hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
-        lpszClassName: w!("JX3KbdMapWindow"),
+        lpszClassName: w!("InputRedirectMap"),
         hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((5 + 1) as *mut core::ffi::c_void),
         ..Default::default()
     };
@@ -185,7 +190,7 @@ unsafe fn show() {
     let title = wide("inputRedirect");
     let window = CreateWindowExW(
         Default::default(),
-        w!("JX3KbdBridgeWindow"),
+        w!("InputRedirectWindow"),
         PCWSTR(title.as_ptr()),
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT,
@@ -222,6 +227,12 @@ unsafe fn show() {
     );
 
 
+    child(window, "STATIC", "键位映射：", 0, 32, 146, 136, 30);
+    let profiles = create_profile_combo(window);
+    if !profiles.is_invalid() {
+        set_font(profiles);
+    }
+
     let autostart = CreateWindowExW(
         Default::default(),
         w!("BUTTON"),
@@ -230,7 +241,7 @@ unsafe fn show() {
             | WS_VISIBLE
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x0003),
         32,
-        316,
+        286,
         240,
         34,
         Some(window),
@@ -248,9 +259,9 @@ unsafe fn show() {
         None,
     );
 
-    child(window, "BUTTON", "启动引擎", CMD_TOGGLE, 32, 230, 210, 62);
-    child(window, "BUTTON", "键盘映射", CMD_MAP, 262, 230, 190, 62);
-    child(window, "BUTTON", "退出程序", CMD_QUIT, 472, 230, 190, 62);
+    child(window, "BUTTON", "启动引擎", CMD_TOGGLE, 32, 200, 210, 62);
+    child(window, "BUTTON", "键盘映射", CMD_MAP, 262, 200, 190, 62);
+    child(window, "BUTTON", "退出程序", CMD_QUIT, 472, 200, 190, 62);
 
     let state = Box::new(WindowState {
         status,
@@ -258,6 +269,7 @@ unsafe fn show() {
     });
     let state = Box::into_raw(state);
     SetWindowLongPtrW(window, GWLP_USERDATA, state as isize);
+    MAIN_WINDOW.store(window.0 as isize, Ordering::SeqCst);
 
     add_tray(&(*state).tray);
     SetTimer(Some(window), TIMER_STATUS, 1000, None);
@@ -353,6 +365,31 @@ unsafe extern "system" fn window_proc(
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
                 CMD_TOGGLE => toggle_keyboard(),
+                CMD_PROFILE => {
+                    if (wparam.0 >> 16) == 1 {
+                        let combo = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                            Some(window),
+                            CMD_PROFILE as i32,
+                        )
+                        .unwrap_or_default();
+                        let index = SendMessageW(
+                            combo,
+                            windows::Win32::UI::WindowsAndMessaging::CB_GETCURSEL,
+                            None,
+                            None,
+                        )
+                        .0 as usize;
+                        let name = if index == 0 {
+                            crate::redirect::remap::NONE.to_owned()
+                        } else {
+                            crate::redirect::remap::list()
+                                .get(index - 1)
+                                .cloned()
+                                .unwrap_or_else(|| crate::redirect::remap::NONE.to_owned())
+                        };
+                        crate::redirect::remap::set_active(&name);
+                    }
+                }
                 CMD_AUTOSTART => {
                     let control = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
                         Some(window),
@@ -570,37 +607,8 @@ fn image_base() -> windows::Win32::Foundation::HINSTANCE {
 
 // ---------------------------------------------------------------- mapping ---
 
-fn keymap_path() -> std::path::PathBuf {
-    let exe = std::env::current_exe().unwrap_or_default();
-    exe.parent()
-        .map(|dir| dir.join("keymap.ini"))
-        .unwrap_or_else(|| std::path::PathBuf::from("keymap.ini"))
-}
-
 fn load_table() -> [u16; ROWS] {
-    let mut table = [0u16; ROWS];
-    let Ok(text) = std::fs::read_to_string(keymap_path()) else {
-        return table;
-    };
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some((source, target)) = line.split_once('=') else {
-            continue;
-        };
-        let (Ok(vk), Ok(usage)) = (
-            u16::from_str_radix(source.trim(), 16),
-            u8::from_str_radix(target.trim(), 16),
-        ) else {
-            continue;
-        };
-        if let Some(row) = USAGES.iter().position(|u| *u == usage) {
-            table[row] = vk;
-        }
-    }
-    table
+    table_for(&crate::redirect::remap::active())
 }
 
 fn key_name(vk: u16) -> String {
@@ -630,7 +638,7 @@ unsafe fn show_mapping(instance: windows::Win32::Foundation::HINSTANCE) {
     let title = wide("键盘映射");
     let window = CreateWindowExW(
         Default::default(),
-        w!("JX3KbdMapWindow"),
+        w!("InputRedirectMap"),
         PCWSTR(title.as_ptr()),
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT,
@@ -665,6 +673,27 @@ unsafe fn show_mapping(instance: windows::Win32::Foundation::HINSTANCE) {
         62,
     );
 
+    child(window, "STATIC", "名称：", 0, 24, 84, 80, 30);
+    let name_combo = CreateWindowExW(
+        Default::default(),
+        w!("COMBOBOX"),
+        PCWSTR::null(),
+        WS_CHILD
+            | WS_VISIBLE
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x0002 | 0x0040),
+        110,
+        82,
+        300,
+        260,
+        Some(window),
+        Some(HMENU(MAP_NAME as *mut core::ffi::c_void)),
+        None,
+        None,
+    )
+    .unwrap_or_default();
+    set_font(name_combo);
+    fill_name_combo(name_combo);
+
     {
         let mut buttons = MAP_BUTTONS.lock().unwrap_or_else(|p| p.into_inner());
         for row in 0..ROWS {
@@ -675,7 +704,7 @@ unsafe fn show_mapping(instance: windows::Win32::Foundation::HINSTANCE) {
                 PCWSTR(label.as_ptr()),
                 WS_CHILD | WS_VISIBLE,
                 px(24),
-                px(96 + row as i32 * 60),
+                px(136 + row as i32 * 60),
                 px(130),
                 px(30),
                 Some(window),
@@ -693,7 +722,7 @@ unsafe fn show_mapping(instance: windows::Win32::Foundation::HINSTANCE) {
                 PCWSTR(text.as_ptr()),
                 WS_CHILD | WS_VISIBLE,
                 px(160),
-                px(88 + row as i32 * 60),
+                px(128 + row as i32 * 60),
                 px(340),
                 px(44),
                 Some(window),
@@ -711,7 +740,7 @@ unsafe fn show_mapping(instance: windows::Win32::Foundation::HINSTANCE) {
                 PCWSTR(clear.as_ptr()),
                 WS_CHILD | WS_VISIBLE,
                 px(516),
-                px(88 + row as i32 * 60),
+                px(128 + row as i32 * 60),
                 px(80),
                 px(44),
                 Some(window),
@@ -725,9 +754,10 @@ unsafe fn show_mapping(instance: windows::Win32::Foundation::HINSTANCE) {
         }
     }
 
-    child(window, "BUTTON", "清除全部", MAP_CLEAR_ALL, 24, 610, 170, 56);
-    child(window, "BUTTON", "保存", MAP_SAVE, 265, 610, 170, 56);
-    child(window, "BUTTON", "关闭", MAP_CLOSE, 506, 610, 170, 56);
+    child(window, "BUTTON", "保存", MAP_SAVE, 24, 640, 150, 56);
+    child(window, "BUTTON", "删除", MAP_DELETE, 190, 640, 150, 56);
+    child(window, "BUTTON", "清除全部", MAP_CLEAR_ALL, 356, 640, 150, 56);
+    child(window, "BUTTON", "关闭", MAP_CLOSE, 522, 640, 150, 56);
 
     let _ = SetWindowsHookExW(WH_KEYBOARD_LL, Some(capture_proc), None, 0);
 }
@@ -768,16 +798,65 @@ fn clear_row(row: usize) {
 }
 
 fn save_table() {
+    let window = HWND(MAP_WINDOW.load(Ordering::SeqCst) as *mut core::ffi::c_void);
+    let name = if window.is_invalid() {
+        String::new()
+    } else {
+        unsafe { control_text(window, MAP_NAME) }
+    };
+    if name.is_empty() || name == crate::redirect::remap::NONE {
+        error_box("请先填写映射名称，再保存。");
+        return;
+    }
     let table = *MAP_VK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut text = String::from("# keymap: virtual key = hid usage (hex)
-");
+    let mut rows: Vec<(u16, u8)> = Vec::new();
     for row in 0..ROWS {
         if table[row] != 0 && table[row] != NATURAL[row] {
-            text.push_str(&format!("{:02X}={:02X}
-", table[row], USAGES[row]));
+            rows.push((table[row], USAGES[row]));
         }
     }
-    let _ = std::fs::write(keymap_path(), text);
+    match crate::redirect::remap::save(&name, &rows) {
+        Ok(()) => {
+            crate::redirect::remap::set_active(&name);
+            refresh_main_profiles();
+            unsafe {
+                fill_name_combo(HWND(MAP_WINDOW.load(Ordering::SeqCst) as *mut core::ffi::c_void));
+            }
+        }
+        Err(error) => error_box(&format!("保存失败：{error}")),
+    }
+}
+
+fn delete_profile() {
+    let window = HWND(MAP_WINDOW.load(Ordering::SeqCst) as *mut core::ffi::c_void);
+    if window.is_invalid() {
+        return;
+    }
+    let name = unsafe { control_text(window, MAP_NAME) };
+    if name.is_empty() {
+        return;
+    }
+    match crate::redirect::remap::delete(&name) {
+        Ok(()) => {
+            if crate::redirect::remap::active() == name {
+                crate::redirect::remap::set_active(crate::redirect::remap::NONE);
+            }
+            refresh_main_profiles();
+            unsafe {
+                let window = HWND(MAP_WINDOW.load(Ordering::SeqCst) as *mut core::ffi::c_void);
+                fill_name_combo(window);
+                // The deleted profile is gone, so its name must not stay in the box.
+                if let Ok(combo) =
+                    windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(window), MAP_NAME as i32)
+                {
+                    let empty = wide("");
+                    let _ = SetWindowTextW(combo, PCWSTR(empty.as_ptr()));
+                }
+                show_rows(table_for(""));
+            }
+        }
+        Err(error) => error_box(&format!("删除失败：{error}")),
+    }
 }
 
 unsafe extern "system" fn map_proc(
@@ -801,6 +880,13 @@ unsafe extern "system" fn map_proc(
                 for row in 0..ROWS {
                     clear_row(row);
                 }
+            } else if id == MAP_NAME {
+                if (wparam.0 >> 16) == 1 {
+                    let name = unsafe { control_text(window, MAP_NAME) };
+                    show_rows(table_for(&name));
+                }
+            } else if id == MAP_DELETE {
+                delete_profile();
             } else if id == MAP_SAVE {
                 save_table();
             } else if id == MAP_CLOSE {
@@ -884,6 +970,161 @@ fn ensure_start_menu_shortcut() {
         &["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script],
     );
 }
+static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+unsafe fn create_profile_combo(parent: HWND) -> HWND {
+    let combo = CreateWindowExW(
+        Default::default(),
+        w!("COMBOBOX"),
+        PCWSTR::null(),
+        WS_CHILD
+            | WS_VISIBLE
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x0003),
+        176,
+        142,
+        280,
+        200,
+        Some(parent),
+        Some(HMENU(CMD_PROFILE as *mut core::ffi::c_void)),
+        None,
+        None,
+    )
+    .unwrap_or_default();
+    refresh_profiles(combo);
+    combo
+}
+
+unsafe fn refresh_profiles(combo: HWND) {
+    if combo.is_invalid() {
+        return;
+    }
+    let _ = SendMessageW(
+        combo,
+        windows::Win32::UI::WindowsAndMessaging::CB_RESETCONTENT,
+        None,
+        None,
+    );
+    let none = wide(crate::redirect::remap::NONE);
+    let _ = SendMessageW(
+        combo,
+        windows::Win32::UI::WindowsAndMessaging::CB_ADDSTRING,
+        None,
+        Some(LPARAM(none.as_ptr() as isize)),
+    );
+    let active = crate::redirect::remap::active();
+    let mut selected = 0usize;
+    for (index, name) in crate::redirect::remap::list().iter().enumerate() {
+        let text = wide(name);
+        let _ = SendMessageW(
+            combo,
+            windows::Win32::UI::WindowsAndMessaging::CB_ADDSTRING,
+            None,
+            Some(LPARAM(text.as_ptr() as isize)),
+        );
+        if *name == active {
+            selected = index + 1;
+        }
+    }
+    let _ = SendMessageW(
+        combo,
+        windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
+        Some(WPARAM(selected)),
+        None,
+    );
+}
+
+fn refresh_main_profiles() {
+    let main = MAIN_WINDOW.load(Ordering::SeqCst);
+    if main == 0 {
+        return;
+    }
+    // SAFETY: the handle is the main window, alive for the life of the process.
+    unsafe {
+        let window = HWND(main as *mut core::ffi::c_void);
+        if let Ok(combo) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
+            Some(window),
+            CMD_PROFILE as i32,
+        ) {
+            refresh_profiles(combo);
+        }
+    }
+}
+
+unsafe fn control_text(parent: HWND, id: usize) -> String {
+    let Ok(control) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(parent), id as i32)
+    else {
+        return String::new();
+    };
+    let mut buffer = [0u16; 128];
+    let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(control, &mut buffer);
+    let len = len.max(0) as usize;
+    String::from_utf16_lossy(&buffer[..len]).trim().to_owned()
+}
+
+unsafe fn fill_name_combo(combo: HWND) {
+    if combo.is_invalid() {
+        return;
+    }
+    let _ = SendMessageW(
+        combo,
+        windows::Win32::UI::WindowsAndMessaging::CB_RESETCONTENT,
+        None,
+        None,
+    );
+    let active = crate::redirect::remap::active();
+    let mut selected: isize = -1;
+    for (index, name) in crate::redirect::remap::list().iter().enumerate() {
+        let text = wide(name);
+        let _ = SendMessageW(
+            combo,
+            windows::Win32::UI::WindowsAndMessaging::CB_ADDSTRING,
+            None,
+            Some(LPARAM(text.as_ptr() as isize)),
+        );
+        if *name == active {
+            selected = index as isize;
+        }
+    }
+    if selected >= 0 {
+        let _ = SendMessageW(
+            combo,
+            windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
+            Some(WPARAM(selected as usize)),
+            None,
+        );
+    }
+}
+
+fn table_for(name: &str) -> [u16; ROWS] {
+    let mut table = [0u16; ROWS];
+    if name.is_empty() || name == crate::redirect::remap::NONE {
+        return table;
+    }
+    for (vk, usage) in crate::redirect::remap::load(name) {
+        if let Some(row) = USAGES.iter().position(|candidate| *candidate == usage) {
+            table[row] = vk;
+        }
+    }
+    table
+}
+
+fn show_rows(table: [u16; ROWS]) {
+    {
+        let mut slot = MAP_VK.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = table;
+    }
+    let buttons = MAP_BUTTONS.lock().unwrap_or_else(|p| p.into_inner());
+    for row in 0..ROWS {
+        let text = wide(&key_name(table[row]));
+        unsafe {
+            let _ = SetWindowTextW(
+                HWND(buttons[row] as *mut core::ffi::c_void),
+                PCWSTR(text.as_ptr()),
+            );
+        }
+    }
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
